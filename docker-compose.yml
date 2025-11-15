@@ -1,0 +1,27 @@
+version: "3.9"
+
+services:
+  api:
+    image: ghcr.io/YOUR_GITHUB_USERNAME/degenter-api:latest
+    # if you want to build locally instead of pulling from registry, uncomment:
+    # build: .
+    env_file:
+      - .env
+    depends_on:
+      - redis
+    restart: unless-stopped
+    ports:
+      # bind only to localhost; nginx will proxy to this
+      - "127.0.0.1:3000:3000"
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis-data:/data
+
+volumes:
+  redis-data:
