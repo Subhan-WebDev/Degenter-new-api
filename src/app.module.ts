@@ -1,4 +1,7 @@
+// src/app.module.ts
 import { Module } from '@nestjs/common';
+import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
+
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { AppPingController } from './app.ping.controller';
@@ -13,10 +16,43 @@ import { HealthModule } from './health/health.module';
 import { TradesModule } from './trades/trades.module';
 import { SwapModule } from './swap/swap.module';
 
+// 🔐 API key guard we added previously
+import { ApiKeyGuard } from './common/guards/api-key.guard';
+
+// 📝 New logs module + interceptor
+import { ApiAccessLogModule } from './logs/api-access-log.module';
+import { ApiAccessLoggerInterceptor } from './common/interceptors/api-access-logger.interceptor';
+
 @Module({
-  imports: [ConfigModule, PgModule, RedisModule, TokensModule, HealthModule, TradesModule, SwapModule],
-  // ⬇️ REMOVE HealthController here. HealthModule already declares it.
-  controllers: [AppController, AppPingController, DbzController, RediszController, CacheDebugController],
-  providers: [AppService],
+  imports: [
+    ConfigModule,
+    PgModule,
+    RedisModule,
+    TokensModule,
+    HealthModule,
+    TradesModule,
+    SwapModule,
+    ApiAccessLogModule, // 👈 add this
+  ],
+  controllers: [
+    AppController,
+    AppPingController,
+    DbzController,
+    RediszController,
+    CacheDebugController,
+  ],
+  providers: [
+    AppService,
+    // Global API key guard (all routes protected)
+    {
+      provide: APP_GUARD,
+      useClass: ApiKeyGuard,
+    },
+    // Global access logger (logs every request)
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: ApiAccessLoggerInterceptor,
+    },
+  ],
 })
 export class AppModule {}

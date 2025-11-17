@@ -164,7 +164,9 @@ export class TokensService {
     for (const p of pools) {
       const fee = this.pairFee(p.pairType || undefined);
       const hasRes = p.zigReserve > 0 && p.tokenReserve > 0;
-      const sim = hasRes ? this.simulateXYK({ fromIsZig: opts.fromIsZig, amountIn: opts.amountIn, Rz: p.zigReserve, Rt: p.tokenReserve, fee }) : null;
+      const sim = hasRes
+        ? this.simulateXYK({ fromIsZig: opts.fromIsZig, amountIn: opts.amountIn, Rz: p.zigReserve, Rt: p.tokenReserve, fee })
+        : null;
       const score = sim ? sim.out : 0;
       const cand = { ...p, fee, sim, score };
       if (!best || cand.score > best.score) best = cand;
@@ -220,8 +222,10 @@ export class TokensService {
   }
 
   /** NEW: compute 30m/1h/4h/24h changes in one shot (used by getOne) */
-  private async changePctMulti(poolId: number): Promise<{ m30: number|null; h1: number|null; h4: number|null; d1: number|null }> {
-    const r = await this.pg.query<{ m30:number|null; h1:number|null; h4:number|null; d1:number|null }>(
+  private async changePctMulti(
+    poolId: number,
+  ): Promise<{ m30: number | null; h1: number | null; h4: number | null; d1: number | null }> {
+    const r = await this.pg.query<{ m30: number | null; h1: number | null; h4: number | null; d1: number | null }>(
       `
       WITH latest AS (
         SELECT close AS now_close
@@ -330,72 +334,116 @@ export class TokensService {
       [bucket, limit, offset],
     );
 
-    const tokenIds = rows.rows.map(r => r.token_id);
+    const tokenIds = rows.rows.map((r) => r.token_id);
     const changeMap = new Map<number, number | null>();
-    const bestMeta = new Map<number, { pool_id:number; pair_contract:string; pair_type:string|null }>();
+    const bestMeta = new Map<number, { pool_id: number; pair_contract: string; pair_type: string | null }>();
     let shapedBest: Map<number, any> | undefined;
 
     if (tokenIds.length && (includeChange || includeBest)) {
       // One setwise pass: best pool by 24h TVL + 24h change
       const bestAndChange = await this.pg.query<{
-        token_id: number; pool_id: number; pair_contract: string; pair_type: string | null; pct_24h: number | null;
+        token_id: number;
+        pool_id: number;
+        pair_contract: string;
+        pair_type: string | null;
+        pct_24h: number | null;
       }>(
         `
         WITH best AS (
-          SELECT base_token_id AS token_id, pool_id, pair_contract, pair_type,
-                 ROW_NUMBER() OVER (PARTITION BY base_token_id ORDER BY COALESCE(pm.tvl_zig,0) DESC NULLS LAST) rn
+          SELECT
+            p.base_token_id AS token_id,
+            p.pool_id,
+            p.pair_contract,
+            p.pair_type,
+            ROW_NUMBER() OVER (
+              PARTITION BY p.base_token_id
+              ORDER BY COALESCE(pm.tvl_zig,0) DESC NULLS LAST
+            ) AS rn
           FROM pools p
-          LEFT JOIN pool_matrix pm ON pm.pool_id=p.pool_id AND pm.bucket='24h'
-          WHERE p.is_uzig_quote=TRUE AND p.base_token_id = ANY($1)
+          LEFT JOIN pool_matrix pm ON pm.pool_id = p.pool_id AND pm.bucket = '24h'
+          WHERE p.is_uzig_quote = TRUE
+            AND p.base_token_id = ANY($1)
         ),
         picked AS (
           SELECT token_id, pool_id, pair_contract, pair_type
           FROM best WHERE rn=1
         ),
+        -- latest close per pool
         last_now AS (
-          SELECT o.pool_id, o.close AS now_close
+          SELECT DISTINCT ON (o.pool_id)
+                 o.pool_id,
+                 o.close AS now_close
           FROM ohlcv_1m o
-          JOIN picked b ON b.pool_id=o.pool_id
-          QUALIFY ROW_NUMBER() OVER (PARTITION BY o.pool_id ORDER BY o.bucket_start DESC) = 1
+          JOIN picked b ON b.pool_id = o.pool_id
+          ORDER BY o.pool_id, o.bucket_start DESC
         ),
+        -- close from ~24h ago (latest <= now - 1440 minutes)
         last_past AS (
-          SELECT o.pool_id, o.close AS past_close
+          SELECT DISTINCT ON (o.pool_id)
+                 o.pool_id,
+                 o.close AS past_close
           FROM ohlcv_1m o
-          JOIN picked b ON b.pool_id=o.pool_id
+          JOIN picked b ON b.pool_id = o.pool_id
           WHERE o.bucket_start <= now() - INTERVAL '1440 minutes'
-          QUALIFY ROW_NUMBER() OVER (PARTITION BY o.pool_id ORDER BY o.bucket_start DESC) = 1
+          ORDER BY o.pool_id, o.bucket_start DESC
         )
-        SELECT p.token_id, p.pool_id, p.pair_contract, p.pair_type,
-               CASE WHEN lp.past_close IS NOT NULL AND lp.past_close<>0
-                    THEN ((ln.now_close - lp.past_close)/lp.past_close)*100
-                    ELSE NULL END AS pct_24h
+        SELECT
+          p.token_id,
+          p.pool_id,
+          p.pair_contract,
+          p.pair_type,
+          CASE
+            WHEN lp.past_close IS NOT NULL AND lp.past_close <> 0
+              THEN ((ln.now_close - lp.past_close) / lp.past_close) * 100
+            ELSE NULL
+          END AS pct_24h
         FROM picked p
-        LEFT JOIN last_now ln ON ln.pool_id=p.pool_id
-        LEFT JOIN last_past lp ON lp.pool_id=p.pool_id
+        LEFT JOIN last_now ln ON ln.pool_id = p.pool_id
+        LEFT JOIN last_past lp ON lp.pool_id = p.pool_id
         `,
         [tokenIds],
       );
 
       for (const r of bestAndChange.rows) {
-        bestMeta.set(r.token_id, { pool_id: r.pool_id, pair_contract: r.pair_contract, pair_type: r.pair_type });
+        bestMeta.set(r.token_id, {
+          pool_id: r.pool_id,
+          pair_contract: r.pair_contract,
+          pair_type: r.pair_type,
+        });
         changeMap.set(r.token_id, r.pct_24h == null ? null : Number(r.pct_24h));
       }
 
       if (includeBest && bestMeta.size) {
-        const poolIds = Array.from(bestMeta.values()).map(v => v.pool_id);
+        const poolIds = Array.from(bestMeta.values()).map((v) => v.pool_id);
         if (poolIds.length) {
           const det = await this.pg.query<{
-            pool_id:number; pair_contract:string; pair_type:string|null;
-            res_base_base:string|null; res_quote_base:string|null; base_exp:number|null; quote_exp:number|null;
-            price_in_zig:string|null; tvl_zig:string|null;
+            pool_id: number;
+            pair_contract: string;
+            pair_type: string | null;
+            res_base_base: string | null;
+            res_quote_base: string | null;
+            base_exp: number | null;
+            quote_exp: number | null;
+            price_in_zig: string | null;
+            tvl_zig: string | null;
           }>(
             `
-            SELECT p.pool_id, p.pair_contract, p.pair_type,
-                   ps.reserve_base_base AS res_base_base,
-                   ps.reserve_quote_base AS res_quote_base,
-                   tb.exponent AS base_exp, tq.exponent AS quote_exp,
-                   (SELECT price_in_zig FROM prices pr WHERE pr.pool_id=p.pool_id AND pr.token_id=p.base_token_id ORDER BY pr.updated_at DESC LIMIT 1) AS price_in_zig,
-                   COALESCE(pm.tvl_zig,0) AS tvl_zig
+            SELECT
+              p.pool_id,
+              p.pair_contract,
+              p.pair_type,
+              ps.reserve_base_base AS res_base_base,
+              ps.reserve_quote_base AS res_quote_base,
+              tb.exponent AS base_exp,
+              tq.exponent AS quote_exp,
+              (
+                SELECT price_in_zig
+                FROM prices pr
+                WHERE pr.pool_id = p.pool_id AND pr.token_id = p.base_token_id
+                ORDER BY pr.updated_at DESC
+                LIMIT 1
+              ) AS price_in_zig,
+              COALESCE(pm.tvl_zig, 0) AS tvl_zig
             FROM pools p
             LEFT JOIN pool_state ps ON ps.pool_id=p.pool_id
             JOIN tokens tb ON tb.token_id=p.base_token_id
@@ -411,11 +459,18 @@ export class TokensService {
             const Rz = Number(r.res_quote_base ?? 0) / 10 ** Number(r.quote_exp ?? 0);
             const mid = Number(r.price_in_zig ?? 0);
             const fee = this.pairFee(r.pair_type || undefined);
-            // tiny simulated sell to fill sim block roughly (keeps parity with your UI without per-row bestSellPool)
+            // tiny simulated sell to fill sim block roughly
             const amtZig = 100 / Math.max(zigUsd, 1e-9);
-            const sim = (Rz>0 && Rt>0 && mid>0)
-              ? this.simulateXYK({ fromIsZig:false, amountIn:(amtZig / mid), Rz, Rt, fee })
-              : null;
+            const sim =
+              Rz > 0 && Rt > 0 && mid > 0
+                ? this.simulateXYK({
+                    fromIsZig: false,
+                    amountIn: amtZig / mid,
+                    Rz,
+                    Rt,
+                    fee,
+                  })
+                : null;
             shapedBest.set(r.pool_id, {
               poolId: String(r.pool_id),
               pairContract: r.pair_contract,
@@ -425,7 +480,7 @@ export class TokensService {
               tvlNative: Number(r.tvl_zig || 0),
               reserves: { zig: Rz, token: Rt },
               sim,
-              amtUsed: amt
+              amtUsed: amt,
             });
           }
         }
@@ -478,7 +533,11 @@ export class TokensService {
     });
 
     const total = rows.rows[0]?.total ? Number(rows.rows[0].total) : 0;
-    return { success: true, data, meta: { bucket, sort, dir, limit, offset, total, includeBest: includeBest ? 1 : 0 } };
+    return {
+      success: true,
+      data,
+      meta: { bucket, sort, dir, limit, offset, total, includeBest: includeBest ? 1 : 0 },
+    };
   }
 
   async gainersOrLosers(
@@ -534,7 +593,11 @@ export class TokensService {
     const changeMap = new Map<number, number | null>();
     await Promise.all(
       rows.rows.map(async (r) => {
-        const pick = await this.bestSellPool(r.token_id, { amountIn: amt, minTvlZig: minBestTvl, zigUsd });
+        const pick = await this.bestSellPool(r.token_id, {
+          amountIn: amt,
+          minTvlZig: minBestTvl,
+          zigUsd,
+        });
         if (!pick?.poolId) {
           changeMap.set(r.token_id, null);
           return;
@@ -573,8 +636,8 @@ export class TokensService {
     const filtered = data.filter((x) => x.change24hPct != null);
     const sorted =
       board === 'gainers'
-        ? filtered.sort((a, b) => (b.change24hPct! - a.change24hPct!))
-        : filtered.sort((a, b) => (a.change24hPct! - b.change24hPct!));
+        ? filtered.sort((a, b) => b.change24hPct! - a.change24hPct!)
+        : filtered.sort((a, b) => a.change24hPct! - b.change24hPct!);
 
     const total = sorted.length;
     const pageItems = sorted.slice(offset, offset + limit);
@@ -631,7 +694,11 @@ export class TokensService {
     if (includeBest && rows.rows.length) {
       const picks = await Promise.all(
         rows.rows.map(async (r) => {
-          const pick = await this.bestSellPool(r.token_id, { amountIn: amt, minTvlZig: minBestTvl, zigUsd });
+          const pick = await this.bestSellPool(r.token_id, {
+            amountIn: amt,
+            minTvlZig: minBestTvl,
+            zigUsd,
+          });
           return { id: r.token_id, pick };
         }),
       );
@@ -704,7 +771,14 @@ export class TokensService {
 
     // If no pool, return minimal object
     if (!best?.poolId) {
-      const srow = await this.pg.query<{ exponent: number | null; image_uri: string | null; website: string | null; twitter: string | null; telegram: string | null; description: string | null }>(
+      const srow = await this.pg.query<{
+        exponent: number | null;
+        image_uri: string | null;
+        website: string | null;
+        twitter: string | null;
+        telegram: string | null;
+        description: string | null;
+      }>(
         `SELECT exponent, image_uri, website, twitter, telegram, description FROM tokens WHERE token_id=$1`,
         [tok.token_id],
       );
@@ -722,7 +796,13 @@ export class TokensService {
           twitter: s.twitter,
           telegram: s.telegram,
           description: s.description,
-          price: { source: 'best', poolId: null, native: null, usd: null, changePct: { '30m': 0, '1h': 0, '4h': 0, '24h': null } },
+          price: {
+            source: 'best',
+            poolId: null,
+            native: null,
+            usd: null,
+            changePct: { '30m': 0, '1h': 0, '4h': 0, '24h': null },
+          },
           liquidity: 0,
           liquidityNative: 0,
           ...(includeBest ? { bestPool: null } : {}),
@@ -735,7 +815,16 @@ export class TokensService {
       `SELECT price_in_zig FROM prices WHERE token_id=$1 AND pool_id=$2 ORDER BY updated_at DESC LIMIT 1`,
       [tok.token_id, best.poolId],
     );
-    const statQ = this.pg.query<{ total_supply_base: string | null; max_supply_base: string | null; exponent: number | null; image_uri: string | null; website: string | null; twitter: string | null; telegram: string | null; description: string | null }>(
+    const statQ = this.pg.query<{
+      total_supply_base: string | null;
+      max_supply_base: string | null;
+      exponent: number | null;
+      image_uri: string | null;
+      website: string | null;
+      twitter: string | null;
+      telegram: string | null;
+      description: string | null;
+    }>(
       `SELECT total_supply_base, max_supply_base, exponent, image_uri, website, twitter, telegram, description
        FROM tokens WHERE token_id=$1`,
       [tok.token_id],
@@ -766,7 +855,15 @@ export class TokensService {
     `,
       [tok.token_id],
     );
-    const aggQ = this.pg.query<{ bucket: string; vbuy: string | null; vsell: string | null; tbuy: string | null; tsell: string | null; uniq: string | null; tvl: string | null }>(
+    const aggQ = this.pg.query<{
+      bucket: string;
+      vbuy: string | null;
+      vsell: string | null;
+      tbuy: string | null;
+      tsell: string | null;
+      uniq: string | null;
+      tvl: string | null;
+    }>(
       `
       SELECT pm.bucket,
              COALESCE(SUM(pm.vol_buy_zig),0)    AS vbuy,
@@ -783,9 +880,17 @@ export class TokensService {
     `,
       [tok.token_id, ['30m', '1h', '4h', '24h']],
     );
-    const poolsCountQ = this.pg.query<{ c: number }>(`SELECT COUNT(*)::int AS c FROM pools WHERE base_token_id=$1`, [tok.token_id]);
-    const holdersQ = this.pg.query<{ holders_count: number }>(`SELECT holders_count FROM token_holders_stats WHERE token_id=$1`, [tok.token_id]);
-    const creationQ = this.pg.query<{ first_ts: string | null }>(`SELECT MIN(created_at) AS first_ts FROM pools WHERE base_token_id=$1`, [tok.token_id]);
+    const poolsCountQ = this.pg.query<{ c: number }>(`SELECT COUNT(*)::int AS c FROM pools WHERE base_token_id=$1`, [
+      tok.token_id,
+    ]);
+    const holdersQ = this.pg.query<{ holders_count: number }>(
+      `SELECT holders_count FROM token_holders_stats WHERE token_id=$1`,
+      [tok.token_id],
+    );
+    const creationQ = this.pg.query<{ first_ts: string | null }>(
+      `SELECT MIN(created_at) AS first_ts FROM pools WHERE base_token_id=$1`,
+      [tok.token_id],
+    );
     const twQ = this.pg.query<{
       handle: string | null;
       user_id: string | null;
@@ -806,8 +911,17 @@ export class TokensService {
     );
     const changeQ = this.changePctMulti(best.poolId);
 
-    const [pr, srow, live, agg, poolsCountRow, holdersRow, creationRow, tw, chg] =
-      await Promise.all([priceQ, statQ, tvlQ, aggQ, poolsCountQ, holdersQ, creationQ, twQ, changeQ]);
+    const [pr, srow, live, agg, poolsCountRow, holdersRow, creationRow, tw, chg] = await Promise.all([
+      priceQ,
+      statQ,
+      tvlQ,
+      aggQ,
+      poolsCountQ,
+      holdersQ,
+      creationQ,
+      twQ,
+      changeQ,
+    ]);
 
     const priceNative = pr.rows[0]?.price_in_zig != null ? Number(pr.rows[0].price_in_zig) : null;
 
@@ -978,13 +1092,28 @@ export class TokensService {
     };
   }
 
-  async poolsForToken(id: string, bucket: string, limit: number, offset: number, includeCaps: boolean) {
+  async poolsForToken(
+    id: string,
+    bucket: string,
+    limit: number,
+    offset: number,
+    includeCaps: boolean,
+  ) {
     const tok = await this.resolveTokenId(id);
     if (!tok) return { success: false, error: 'token not found' };
     const zigUsd = await this.getZigUsd();
 
-    const header = await this.pg.query<{ token_id: number; symbol: string | null; denom: string; image_uri: string | null; total_supply_base: string | null; max_supply_base: string | null; exponent: number | null }>(
-      `SELECT token_id, symbol, denom, image_uri, total_supply_base, max_supply_base, exponent FROM tokens WHERE token_id=$1`,
+    const header = await this.pg.query<{
+      token_id: number;
+      symbol: string | null;
+      denom: string;
+      image_uri: string | null;
+      total_supply_base: string | null;
+      max_supply_base: string | null;
+      exponent: number | null;
+    }>(
+      `SELECT token_id, symbol, denom, image_uri, total_supply_base, max_supply_base, exponent
+       FROM tokens WHERE token_id=$1`,
       [tok.token_id],
     );
     const h = header.rows[0];
@@ -1025,7 +1154,9 @@ export class TokensService {
       JOIN tokens q ON q.token_id=p.quote_token_id
       LEFT JOIN pool_matrix pm ON pm.pool_id=p.pool_id AND pm.bucket=$2
       LEFT JOIN LATERAL (
-        SELECT price_in_zig FROM prices WHERE pool_id=p.pool_id AND token_id=p.base_token_id
+        SELECT price_in_zig
+        FROM prices
+        WHERE pool_id=p.pool_id AND token_id=p.base_token_id
         ORDER BY updated_at DESC LIMIT 1
       ) pr ON TRUE
       WHERE p.base_token_id=$1
@@ -1039,13 +1170,25 @@ export class TokensService {
       const priceN = r.is_uzig_quote ? this.toNum(r.price_in_zig) : null;
       const tvlN = this.toNum(r.tvl_zig) || 0;
       const volN = this.toNum(r.vol_zig) || 0;
-      const mcapN = includeCaps && priceN != null && circ != null ? priceN * circ : null;
-      const fdvN = includeCaps && priceN != null && max != null ? priceN * max : null;
+      const mcapN =
+        includeCaps && priceN != null && circ != null ? priceN * circ : null;
+      const fdvN =
+        includeCaps && priceN != null && max != null ? priceN * max : null;
 
       const item: any = {
         pairContract: r.pair_contract,
-        base: { tokenId: r.base_token_id, symbol: r.base_symbol, denom: r.base_denom, exponent: this.toNum(r.base_exp) },
-        quote: { tokenId: r.quote_token_id, symbol: r.quote_symbol, denom: r.quote_denom, exponent: this.toNum(r.quote_exp) },
+        base: {
+          tokenId: r.base_token_id,
+          symbol: r.base_symbol,
+          denom: r.base_denom,
+          exponent: this.toNum(r.base_exp),
+        },
+        quote: {
+          tokenId: r.quote_token_id,
+          symbol: r.quote_symbol,
+          denom: r.quote_denom,
+          exponent: this.toNum(r.quote_exp),
+        },
         isUzigQuote: r.is_uzig_quote === true,
         createdAt: r.created_at,
         priceNative: priceN,
@@ -1069,7 +1212,12 @@ export class TokensService {
 
     return {
       success: true,
-      token: { tokenId: h.token_id, symbol: h.symbol, denom: h.denom, imageUri: h.image_uri },
+      token: {
+        tokenId: h.token_id,
+        symbol: h.symbol,
+        denom: h.denom,
+        imageUri: h.image_uri,
+      },
       data,
       meta: { bucket, includeCaps: includeCaps ? 1 : 0 },
     };
@@ -1079,8 +1227,13 @@ export class TokensService {
     const tok = await this.resolveTokenId(id);
     if (!tok) return { success: false, error: 'token not found' };
 
-    const sup = await this.pg.query<{ max_supply_base: string | null; total_supply_base: string | null; exponent: number | null }>(
-      `SELECT max_supply_base, total_supply_base, exponent FROM tokens WHERE token_id=$1`,
+    const sup = await this.pg.query<{
+      max_supply_base: string | null;
+      total_supply_base: string | null;
+      exponent: number | null;
+    }>(
+      `SELECT max_supply_base, total_supply_base, exponent
+       FROM tokens WHERE token_id=$1`,
       [tok.token_id],
     );
     const exp = sup.rows[0]?.exponent != null ? Number(sup.rows[0]?.exponent) : 6;
@@ -1088,7 +1241,8 @@ export class TokensService {
     const totBase = Number(sup.rows[0]?.total_supply_base || 0);
 
     const totalRow = await this.pg.query<{ total: string }>(
-      `SELECT COUNT(*)::bigint AS total FROM holders WHERE token_id=$1 AND balance_base::numeric > 0`,
+      `SELECT COUNT(*)::bigint AS total
+       FROM holders WHERE token_id=$1 AND balance_base::numeric > 0`,
       [tok.token_id],
     );
     const total = Number(totalRow.rows[0]?.total || 0);
@@ -1111,10 +1265,24 @@ export class TokensService {
       const balDisp = Number(r.bal) / 10 ** exp;
       const pctMax = maxBase > 0 ? (Number(r.bal) / maxBase) * 100 : null;
       const pctTot = totBase > 0 ? (Number(r.bal) / totBase) * 100 : null;
-      return { address: r.address, balance: balDisp, pctOfMax: pctMax, pctOfTotal: pctTot };
+      return {
+        address: r.address,
+        balance: balDisp,
+        pctOfMax: pctMax,
+        pctOfTotal: pctTot,
+      };
     });
 
-    return { success: true, data: holders, meta: { limit, offset, totalHolders: total, top10PctOfMax: pctTop10Max } };
+    return {
+      success: true,
+      data: holders,
+      meta: {
+        limit,
+        offset,
+        totalHolders: total,
+        top10PctOfMax: pctTop10Max,
+      },
+    };
   }
 
   async security(id: string) {
@@ -1274,15 +1442,32 @@ export class TokensService {
 
   private tfToSec(tf?: string) {
     const map: Record<string, number> = {
-      '1m': 60, '5m': 300, '15m': 900, '30m': 1800,
-      '1h': 3600, '2h': 7200, '4h': 14400, '8h': 28800, '12h': 43200,
-      '1d': 86400, '3d': 259200, '5d': 432000,
-      '1w': 604800, '1M': 2592000, '3M': 7776000,
+      '1m': 60,
+      '5m': 300,
+      '15m': 900,
+      '30m': 1800,
+      '1h': 3600,
+      '2h': 7200,
+      '4h': 14400,
+      '8h': 28800,
+      '12h': 43200,
+      '1d': 86400,
+      '3d': 259200,
+      '5d': 432000,
+      '1w': 604800,
+      '1M': 2592000,
+      '3M': 7776000,
     };
     if (map[tf || '']) return map[tf || '']!;
     const g = /^(\d+)([mhdwM])$/.exec(tf || '');
     if (!g) return 60;
-    const mult: Record<string, number> = { m: 60, h: 3600, d: 86400, w: 604800, M: 2592000 };
+    const mult: Record<string, number> = {
+      m: 60,
+      h: 3600,
+      d: 86400,
+      w: 604800,
+      M: 2592000,
+    };
     return Number(g[1]) * (mult[g[2]] || 60);
   }
 
@@ -1328,24 +1513,35 @@ export class TokensService {
         const to = new Date(toIso);
         fromIso = new Date(to.getTime() - spanSec * 1000).toISOString();
       } else if (q.window) {
-        const bars = Math.max(1, Math.min(parseInt(String(q.window), 10) || 300, 5000));
+        const bars = Math.max(
+          1,
+          Math.min(parseInt(String(q.window), 10) || 300, 5000),
+        );
         const to = new Date(toIso);
         fromIso = new Date(to.getTime() - bars * stepSec * 1000).toISOString();
       } else {
         const bars = tf === '1m' ? 1440 : 300;
-        fromIso = new Date(new Date(toIso).getTime() - bars * stepSec * 1000).toISOString();
+        fromIso = new Date(
+          new Date(toIso).getTime() - bars * stepSec * 1000,
+        ).toISOString();
       }
     }
 
     const zigUsd = await this.getZigUsd();
 
     // supply for mcap
-    const ss = await this.pg.query<{ total_supply_base: string | null; exponent: number | null }>(
+    const ss = await this.pg.query<{
+      total_supply_base: string | null;
+      exponent: number | null;
+    }>(
       `SELECT total_supply_base, exponent FROM tokens WHERE token_id=$1`,
       [tok.token_id],
     );
     const exp = ss.rows[0]?.exponent != null ? Number(ss.rows[0]?.exponent) : 6;
-    const circ = ss.rows[0]?.total_supply_base != null ? Number(ss.rows[0].total_supply_base) / 10 ** exp : null;
+    const circ =
+      ss.rows[0]?.total_supply_base != null
+        ? Number(ss.rows[0].total_supply_base) / 10 ** exp
+        : null;
 
     // Determine pool set + seed
     let headerSQL = ``;
@@ -1372,18 +1568,25 @@ export class TokensService {
       `,
         [tok.token_id, fromIso],
       );
-      seedPrevClose = qx.rows[0]?.close != null ? Number(qx.rows[0].close) : null;
+      seedPrevClose =
+        qx.rows[0]?.close != null ? Number(qx.rows[0].close) : null;
     } else if (priceSource === 'pool') {
       let poolRow: { pool_id: number } | null = null;
       if (poolIdParam || pairParam) {
         const qr = await this.pg.query<{ pool_id: number }>(
-          `SELECT pool_id FROM pools WHERE (pool_id::text=$1 OR pair_contract=$1) AND base_token_id=$2 LIMIT 1`,
+          `SELECT pool_id FROM pools
+           WHERE (pool_id::text=$1 OR pair_contract=$1) AND base_token_id=$2
+           LIMIT 1`,
           [poolIdParam || pairParam, tok.token_id],
         );
         poolRow = qr.rows[0] || null;
       }
       if (!poolRow?.pool_id) {
-        return { success: true, data: [], meta: { tf, mode, unit, fill, priceSource: 'pool', poolId: null } };
+        return {
+          success: true,
+          data: [],
+          meta: { tf, mode, unit, fill, priceSource: 'pool', poolId: null },
+        };
       }
       params = [poolRow.pool_id, fromIso, toIso, stepSec];
       headerSQL = `
@@ -1401,12 +1604,21 @@ export class TokensService {
       `,
         [poolRow.pool_id, fromIso],
       );
-      seedPrevClose = qx.rows[0]?.close != null ? Number(qx.rows[0].close) : null;
+      seedPrevClose =
+        qx.rows[0]?.close != null ? Number(qx.rows[0].close) : null;
     } else {
       // best (default)
-      const best = await this.bestSellPool(tok.token_id, { amountIn: amt, minTvlZig: minBestTvl, zigUsd });
+      const best = await this.bestSellPool(tok.token_id, {
+        amountIn: amt,
+        minTvlZig: minBestTvl,
+        zigUsd,
+      });
       if (!best?.poolId) {
-        return { success: true, data: [], meta: { tf, mode, unit, fill, priceSource: 'best', poolId: null } };
+        return {
+          success: true,
+          data: [],
+          meta: { tf, mode, unit, fill, priceSource: 'best', poolId: null },
+        };
       }
       params = [best.poolId, fromIso, toIso, stepSec];
       headerSQL = `
@@ -1424,7 +1636,8 @@ export class TokensService {
       `,
         [best.poolId, fromIso],
       );
-      seedPrevClose = qx.rows[0]?.close != null ? Number(qx.rows[0].close) : null;
+      seedPrevClose =
+        qx.rows[0]?.close != null ? Number(qx.rows[0].close) : null;
     }
 
     const rs = await this.pg.query<{
@@ -1440,16 +1653,23 @@ export class TokensService {
       ${headerSQL}
       tagged AS (
         SELECT
-          bucket_start, open, high, low, close, volume_zig, trade_count,
+          bucket_start,
+          open,
+          high,
+          low,
+          close,
+          volume_zig,
+          trade_count,
           to_timestamp(floor(extract(epoch from bucket_start)/$4)*$4) AT TIME ZONE 'UTC' AS bucket_ts
         FROM src
       ),
       sums AS (
-        SELECT bucket_ts,
-               MIN(low)  AS low,
-               MAX(high) AS high,
-               SUM(volume_zig)  AS volume_native,
-               SUM(trade_count) AS trades
+        SELECT
+          bucket_ts,
+          MIN(low)  AS low,
+          MAX(high) AS high,
+          SUM(volume_zig)  AS volume_native,
+          SUM(trade_count) AS trades
         FROM tagged
         GROUP BY bucket_ts
       ),
@@ -1463,8 +1683,14 @@ export class TokensService {
         FROM tagged
         ORDER BY bucket_ts, bucket_start DESC
       )
-      SELECT EXTRACT(EPOCH FROM s.bucket_ts)::bigint AS ts_sec,
-             f.open, s.high, s.low, l.close, s.volume_native, s.trades
+      SELECT
+        EXTRACT(EPOCH FROM s.bucket_ts)::bigint AS ts_sec,
+        f.open,
+        s.high,
+        s.low,
+        l.close,
+        s.volume_native,
+        s.trades
       FROM sums s
       LEFT JOIN firsts f USING (bucket_ts)
       LEFT JOIN lasts  l USING (bucket_ts)
@@ -1474,8 +1700,10 @@ export class TokensService {
     );
 
     // JS gap fill
-    const start = Math.floor(new Date(fromIso!).getTime() / 1000 / stepSec) * stepSec;
-    const end = Math.floor(new Date(toIso!).getTime() / 1000 / stepSec) * stepSec;
+    const start =
+      Math.floor(new Date(fromIso!).getTime() / 1000 / stepSec) * stepSec;
+    const end =
+      Math.floor(new Date(toIso!).getTime() / 1000 / stepSec) * stepSec;
 
     const bySec = new Map<number, any>(
       rs.rows.map((r) => [
@@ -1492,8 +1720,19 @@ export class TokensService {
       ]),
     );
 
-    let prevClose = fill === 'prev' && Number.isFinite(Number(seedPrevClose)) ? Number(seedPrevClose) : null;
-    const out: Array<{ ts_sec: number; open: number; high: number; low: number; close: number; volume: number; trades: number }> = [];
+    let prevClose =
+      fill === 'prev' && Number.isFinite(Number(seedPrevClose))
+        ? Number(seedPrevClose)
+        : null;
+    const out: Array<{
+      ts_sec: number;
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+      volume: number;
+      trades: number;
+    }> = [];
 
     for (let ts = start; ts <= end; ts += stepSec) {
       const r = bySec.get(ts);
@@ -1501,33 +1740,57 @@ export class TokensService {
         const openAdj = prevClose != null ? prevClose : r.open;
         const highAdj = Math.max(r.high, openAdj);
         const lowAdj = Math.min(r.low, openAdj);
-        const base = { ts_sec: ts, open: openAdj, high: highAdj, low: lowAdj, close: r.close, volume: r.volume, trades: r.trades };
+        const base = {
+          ts_sec: ts,
+          open: openAdj,
+          high: highAdj,
+          low: lowAdj,
+          close: r.close,
+          volume: r.volume,
+          trades: r.trades,
+        };
         out.push(base);
         prevClose = base.close;
       } else if (fill !== 'none') {
         if (fill === 'prev' && prevClose != null) {
-          out.push({ ts_sec: ts, open: prevClose, high: prevClose, low: prevClose, close: prevClose, volume: 0, trades: 0 });
+          out.push({
+            ts_sec: ts,
+            open: prevClose,
+            high: prevClose,
+            low: prevClose,
+            close: prevClose,
+            volume: 0,
+            trades: 0,
+          });
         } else if (fill === 'zero') {
-          out.push({ ts_sec: ts, open: 0, high: 0, low: 0, close: 0, volume: 0, trades: 0 });
+          out.push({
+            ts_sec: ts,
+            open: 0,
+            high: 0,
+            low: 0,
+            close: 0,
+            volume: 0,
+            trades: 0,
+          });
           prevClose = 0;
         }
       }
     }
 
     const conv = out.map((b) => {
-      const o = { ...b };
+      const o: any = { ...b };
       if (mode === 'mcap' && circ != null) {
         o.open *= circ;
         o.high *= circ;
-        o.low  *= circ;
-        o.close*= circ;
+        o.low *= circ;
+        o.close *= circ;
       }
       if (unit === 'usd') {
-        o.open  *= zigUsd;
-        o.high  *= zigUsd;
-        o.low   *= zigUsd;
+        o.open *= zigUsd;
+        o.high *= zigUsd;
+        o.low *= zigUsd;
         o.close *= zigUsd;
-        o.volume*= zigUsd;
+        o.volume *= zigUsd;
       }
       return o;
     });
@@ -1544,7 +1807,9 @@ export class TokensService {
         stepSec,
         alignedFromSec: start,
         alignedToSecExclusive: end + stepSec,
-        prevCloseSeed: Number.isFinite(Number(seedPrevClose)) ? seedPrevClose : null,
+        prevCloseSeed: Number.isFinite(Number(seedPrevClose))
+          ? seedPrevClose
+          : null,
       },
     };
   }
